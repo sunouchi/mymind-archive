@@ -39,6 +39,7 @@ import mimetypes
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -85,6 +86,9 @@ EXT_BY_TYPE = {
     "audio/mpeg": ".mp3", "audio/mp4": ".m4a", "text/plain": ".txt", "text/markdown": ".md",
 }
 REDIRECT_CODES = (301, 302, 303, 307, 308)
+# 画像・原本の置き場 (CDN) は TLS 1.3 でしかつながらない。macOS 標準の Python 3.9 は TLS 1.2 までなので、
+# そのときだけ macOS 標準の curl に取らせる。新しい Python なら None (Python だけで取る)
+CURL = None if ssl.HAS_TLSv1_3 else shutil.which("curl", path="/usr/bin")
 # (シークレットを base64 デコードして鍵にするか, path クレームにクエリを含めるか)
 AUTH_MODES = [(True, False), (False, False), (True, True), (False, True)]
 
@@ -492,6 +496,8 @@ class Client:
         """認証なしで URL を取る (CDN 用)。"""
         if not url.lower().startswith("https://") and not url.startswith(API_BASE):
             raise ApiError(0, "https 以外の URL は取りません")
+        if CURL:
+            return self._fetch_with_curl(url, dest, max_bytes)
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         try:
             resp = self.plain.open(req, timeout=180)
@@ -503,6 +509,29 @@ class Client:
             return self._save_stream(resp, dest, max_bytes)
         finally:
             resp.close()
+
+    def _fetch_with_curl(self, url, dest, max_bytes):
+        if re.search(r'["\\\s]', url):
+            raise ApiError(0, "URL に使えない文字があります")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        cmd = [CURL, "-q", "--silent", "--show-error", "--location", "--proto-redir", "=https",
+               "--connect-timeout", "30", "--max-time", "900", "--user-agent", USER_AGENT,
+               "--output", dest, "--write-out", "%{http_code} %{content_type}", "--config", "-"]
+        if max_bytes:
+            cmd += ["--max-filesize", str(max_bytes)]
+        # URL には署名が付いている。プロセスの一覧に出ないように、標準入力から渡す
+        p = subprocess.run(cmd, input='url = "%s"\n' % url, capture_output=True, text=True)
+        size = os.path.getsize(dest) if os.path.exists(dest) else 0
+        if p.returncode == 63 or (max_bytes and size > max_bytes):
+            raise ApiError(413, "大きすぎるので取りません")
+        if p.returncode != 0:
+            raise ApiError(0, "通信エラー: %s" % p.stderr.strip()[:200])
+        code, _, ctype = p.stdout.partition(" ")
+        if int(code) >= 400:
+            raise ApiError(int(code), "画像・原本の置き場が断りました")
+        if size == 0:
+            raise ApiError(0, "中身が空でした")
+        return ctype.split(";")[0].strip().lower(), size
 
     def download(self, path, dest, max_bytes=None):
         """API 経由でファイルを取る。CDN へのリダイレクトには認証ヘッダーを付けずに付いていく。"""

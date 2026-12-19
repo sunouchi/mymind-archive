@@ -20,6 +20,8 @@ REPO = os.path.dirname(HERE)
 SCRIPTS = os.path.join(REPO, "scripts")
 sys.path.insert(0, HERE)
 sys.path.insert(0, SCRIPTS)
+sys.path.insert(0, REPO)
+import backup  # noqa: E402
 import store_key  # noqa: E402
 from mock_api import KID, SECRET_B64, MockMymind  # noqa: E402
 
@@ -135,6 +137,70 @@ class DailyTest(Base):
         p = self.call(sys.executable, os.path.join(REPO, "backup.py"), "--check")
         self.assertEqual(p.returncode, 1)
         self.assertIn("認証に失敗しました", p.stdout)
+
+
+class FetchTest(Base):
+    """画像・原本の取得は、Python だけのときも、curl に取らせるときも、同じ結果になる。"""
+
+    def setUp(self):
+        super().setUp()
+        self.mock = MockMymind()
+        self.addCleanup(self.mock.close)
+        self.mock.files[("a", "blob")] = (b"x" * 1000, "image/png")
+        self.mock.files[("a", "empty")] = (b"", "image/png")
+        self.dest = os.path.join(self.tmp, "new", "file")
+        p = mock.patch.object(backup, "API_BASE", self.mock.base)
+        p.start()
+        self.addCleanup(p.stop)
+        self.client = backup.Client(KID, SECRET_B64, {}, dict(backup.DEFAULT_CONFIG))
+
+    def both(self):
+        for curl in (None, "/usr/bin/curl"):
+            if curl and not os.path.exists(curl):
+                continue
+            with self.subTest(curl=curl), mock.patch.object(backup, "CURL", curl):
+                yield curl
+
+    def fails(self, status, kind, **kw):
+        with self.assertRaises(backup.ApiError) as e:
+            self.client.fetch_plain("%s/cdn/a/%s?Signature=secret" % (self.mock.base, kind), self.dest, **kw)
+        self.assertEqual(e.exception.status, status)
+        self.assertNotIn("secret", str(e.exception))
+
+    def test_ok(self):
+        for _ in self.both():
+            got = self.client.fetch_plain(self.mock.base + "/cdn/a/blob", self.dest, 1000)
+            self.assertEqual(got, ("image/png", 1000))
+            with open(self.dest, "rb") as f:
+                self.assertEqual(f.read(), b"x" * 1000)
+
+    def test_failures(self):
+        for _ in self.both():
+            self.fails(413, "blob", max_bytes=999)
+            self.fails(404, "none")
+            self.fails(0, "empty")
+
+    def test_unreachable_and_unsafe_url(self):
+        for curl in self.both():
+            with mock.patch.object(backup, "API_BASE", "http://127.0.0.1:1"), self.assertRaises(backup.ApiError) as e:
+                self.client.fetch_plain("http://127.0.0.1:1/x", self.dest)
+            self.assertEqual(e.exception.status, 0)
+            with self.assertRaises(backup.ApiError):
+                self.client.fetch_plain("http://example.com/x", self.dest)
+            if curl:
+                with self.assertRaises(backup.ApiError):
+                    self.client.fetch_plain(self.mock.base + '/cdn/a/blob"\noutput = "/tmp/x', self.dest)
+
+    def test_signed_url_is_not_in_the_process_list(self):
+        done = subprocess.CompletedProcess([], 0, "200 image/png", "")
+        os.makedirs(os.path.dirname(self.dest))
+        with open(self.dest, "wb") as f:
+            f.write(b"x")
+        with mock.patch.object(backup, "CURL", "/usr/bin/curl"), \
+                mock.patch.object(backup.subprocess, "run", return_value=done) as run:
+            self.client.fetch_plain("https://example.com/x?Signature=secret", self.dest)
+        self.assertNotIn("secret", " ".join(run.call_args.args[0]))
+        self.assertIn("secret", run.call_args.kwargs["input"])
 
 
 class StoreKeyTest(unittest.TestCase):
