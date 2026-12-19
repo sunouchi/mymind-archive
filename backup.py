@@ -580,6 +580,23 @@ def obj_kind(obj):
     return obj.get("entityType") or obj.get("type")
 
 
+def obj_body(obj):
+    """本文。メモは content に、X の投稿などは mainEntity の content に入っている。"""
+    me = obj.get("mainEntity")
+    return body_text(obj.get("content")) or body_text(me.get("content") if isinstance(me, dict) else None)
+
+
+def space_members(spaces):
+    """GET /spaces の答えを、{オブジェクトの ID: 入っているスペース} に組み直す。一覧の側には、スペースが入っていないため。"""
+    members = {}
+    for s in sorted((s for s in spaces if isinstance(s, dict) and s.get("id")), key=lambda s: s["id"]):
+        for o in s.get("objects") or []:
+            oid = o.get("id") if isinstance(o, dict) else o
+            if oid:
+                members.setdefault(oid, []).append({"id": s["id"], "name": s.get("name")})
+    return members
+
+
 def obj_summary(obj):
     s = obj.get("summary")
     if not s and isinstance(obj.get("ai"), dict):
@@ -747,6 +764,9 @@ def build_markdown(obj, st, spaces_map):
     blob_file = (media.get("blob") or {}).get("file")
     if blob_file and media["blob"].get("status") == "done" and blob_file != image:
         out += ["原本ファイル: [%s](<%s>)" % (blob_file, blob_file), ""]
+    shot = media.get("screenshot") or {}
+    if shot.get("file") and shot.get("status") == "done" and shot["file"] != image:
+        out += ["保存時のページ: [%s](<%s>)" % (shot["file"], shot["file"]), ""]
 
     notes = [body_text(n.get("content") if isinstance(n, dict) else n) for n in (obj.get("notes") or [])]
     notes = [n for n in notes if n]
@@ -754,7 +774,7 @@ def build_markdown(obj, st, spaces_map):
         out += ["## メモ", ""]
         for n in notes:
             out += [n, ""]
-    content = body_text(obj.get("content"))
+    content = obj_body(obj)
     if content:
         out += ["## 本文", "", content, ""]
     return "\n".join(out).rstrip() + "\n"
@@ -979,18 +999,21 @@ def run(args):
     client = Client(kid, secret, state, cfg)
     log("開始 (v%s) 手元 %d 件" % (VERSION, len(objs)))
 
-    # 1) スペース名
+    # 1) スペースの名前と、それぞれに入っているもの
     try:
-        for s in client.get_json("/spaces"):
+        spaces = client.get_json("/spaces")
+        for s in spaces:
             if isinstance(s, dict) and s.get("id"):
                 spaces_map[s["id"]] = s.get("name")
         state["spaces"] = spaces_map
+        state["space_members"] = space_members(spaces)
     except AuthError as e:
         log(str(e))
         record_failure(now_iso, str(e))
         return 2
     except (ApiError, StopForQuota, ValueError) as e:
-        log("スペース一覧は取れませんでした (続行): %s" % e)
+        log("スペース一覧は取れませんでした (前回のもので続行): %s" % e)
+    members = state.get("space_members")
 
     # 2) 全件の一覧。文章と生データはここで全部そろう
     query = {"contentAs": "text/markdown"}
@@ -1004,6 +1027,8 @@ def run(args):
             if not isinstance(oid, str) or not re.match(r"^[A-Za-z0-9_-]{6,64}$", oid):
                 continue
             seen.add(oid)
+            if members is not None and "spaces" not in obj:
+                obj["spaces"] = members.get(oid, [])
             st = objs.get(oid)
             if st is not None and st.get("deleted") and not obj.get("deleted"):
                 st["deleted"] = None
