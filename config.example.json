@@ -1,6 +1,6 @@
 {
   "data_dir": "~/mymind-archive",
-  "mirror_dir": "~/Library/CloudStorage/Dropbox/mymind-archive",
+  "mirror_dir": null,
   "include_embeddings": true,
   "download_screenshots": true,
   "download_blobs": true,

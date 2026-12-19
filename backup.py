@@ -22,6 +22,7 @@ mymind の中身を、公式API (https://access.mymind.com/api) で毎日手元�
   backup.py --probe    お試し。認証と件数、消費クレジットを確かめるだけで何も書かない
   backup.py --no-media 文章だけ。画像・原本は取りに行かない
   backup.py --rebuild  通信なし。手元の生データから Markdown を作り直す
+  backup.py --check    通信なし。実行の記録を読み、止まっていないかを確かめる (問題があれば終了コード 1)
 
 Python 3.9 以上 / 標準ライブラリのみ。
 """
@@ -238,11 +239,7 @@ def load_credentials():
         d = load_json(path, {})
         if d.get("kid") and d.get("secret"):
             return d["kid"].strip(), d["secret"].strip()
-    raise SystemExit(
-        "mymind の API キーが見つかりません。キーチェーンに登録してください:\n"
-        "  security add-generic-password -U -s mymind-archive -a kid -w\n"
-        "  security add-generic-password -U -s mymind-archive -a secret -w"
-    )
+    raise SystemExit("mymind の API キーが見つかりません。scripts/store_key.py で、キーチェーンに入れてください")
 
 
 # ---------------------------------------------------------------- API クライアント
@@ -807,6 +804,17 @@ def save_state(state):
     write_atomic(os.path.join(DATA, "state.json"), json.dumps(state, ensure_ascii=False, indent=1, sort_keys=True))
 
 
+def record_run(summary):
+    """実行の記録に 1 行足す。--check がこれを読む。"""
+    with open(os.path.join(DATA, "runs.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(summary, ensure_ascii=False) + "\n")
+
+
+def record_failure(now_iso, message):
+    """一覧に届く前に止まった回。人が直すまで続くもの (鍵が無い・通らない) だけがここに来る。"""
+    record_run({"at": now_iso, "complete": False, "note": [message], "action": [message]})
+
+
 def acquire_lock():
     os.makedirs(DATA, exist_ok=True)
     f = open(os.path.join(DATA, ".lock"), "w")
@@ -923,6 +931,7 @@ def run(args):
     stats = {"new": 0, "updated": 0, "unchanged": 0, "deleted": 0, "restored": 0,
              "media": 0, "media_pending": 0, "mirrored": 0}
     note = []
+    action = []  # note のうち、人が手を動かすまで直らないもの
 
     if args.rebuild:
         n = 0
@@ -933,7 +942,11 @@ def run(args):
         log("Markdown を作り直しました: %d 件" % n)
         return 0
 
-    kid, secret = load_credentials()
+    try:
+        kid, secret = load_credentials()
+    except SystemExit as e:
+        record_failure(now_iso, str(e))
+        raise
     client = Client(kid, secret, state, cfg)
     log("開始 (v%s) 手元 %d 件" % (VERSION, len(objs)))
 
@@ -945,6 +958,7 @@ def run(args):
         state["spaces"] = spaces_map
     except AuthError as e:
         log(str(e))
+        record_failure(now_iso, str(e))
         return 2
     except (ApiError, StopForQuota, ValueError) as e:
         log("スペース一覧は取れませんでした (続行): %s" % e)
@@ -975,6 +989,7 @@ def run(args):
         complete = True
     except AuthError as e:
         log(str(e))
+        record_failure(now_iso, str(e))
         return 2
     except StopForQuota:
         note.append("一覧の途中でクレジットが尽きました")
@@ -991,8 +1006,9 @@ def run(args):
         missing = [oid for oid in active if oid not in seen]
         limit = max(20, float(cfg["mass_delete_guard"]) * len(active))
         if missing and not args.accept_mass_delete and len(missing) > limit:
-            note.append("%d 件が一覧から消えています。多すぎるので今回は削除扱いにしていません "
-                        "(本当に消したなら --accept-mass-delete を付けて実行)" % len(missing))
+            action.append("%d 件が一覧から消えています。多すぎるので今回は削除扱いにしていません "
+                          "(本当に消したなら --accept-mass-delete を付けて実行)" % len(missing))
+            note.append(action[-1])
             missing = []
         for oid in missing:
             st = objs[oid]
@@ -1081,9 +1097,8 @@ def run(args):
     summary = dict({k: v for k, v in stats.items() if k != "mirrored"}, at=now_iso, listed=len(seen), complete=complete, total=len(objs),
                    deleted_total=sum(1 for s in objs.values() if s.get("deleted")),
                    cost=client.cost, requests=client.requests,
-                   quota={k: v for k, v in client.limits.items()}, note=note)
-    with open(os.path.join(DATA, "runs.jsonl"), "a", encoding="utf-8") as f:
-        f.write(json.dumps(summary, ensure_ascii=False) + "\n")
+                   quota={k: v for k, v in client.limits.items()}, note=note, action=action)
+    record_run(summary)
     if cfg["mirror_dir"]:
         parent = os.path.dirname(cfg["mirror_dir"].rstrip("/"))
         if os.path.isdir(parent):
@@ -1102,6 +1117,49 @@ def run(args):
 def _neg(iso):
     dt = parse_iso(iso)
     return -dt.timestamp() if dt else 0.0
+
+
+def check(max_age_hours):
+    """実行の記録を読み、止まっていないかを確かめる。通信はしない。問題があれば 1 を返す。
+
+    1 回だけの失敗 (通信の不調など) は次の回で直るので、ここでは挙げない。クレジットが足りずに
+    画像・原本が次回に回ったことも、待てば進むので挙げない。
+    """
+    path = os.path.join(load_config()["data_dir"], "runs.jsonl")
+    runs = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue  # 書きかけで止まった行
+                if isinstance(r, dict) and parse_iso(r.get("at")):
+                    runs.append(r)
+    except FileNotFoundError:
+        pass
+    if not runs:
+        print("NG  まだ 1 度も動いていません (%s がありません)" % path)
+        return 1
+    last = runs[-1]
+    good = next((r for r in reversed(runs) if r.get("complete")), None)
+    problems = list(last.get("action") or [])
+    if good is None:
+        if not problems:
+            problems.append("まだ 1 度も、一覧を最後まで取れていません")
+    else:
+        hours = (datetime.now(timezone.utc) - parse_iso(good["at"])).total_seconds() / 3600
+        if hours > max_age_hours:
+            problems.append("最後に成功したのは %s で、%d 時間たっています" % (
+                local_dt(good["at"]).strftime("%Y-%m-%d %H:%M"), hours))
+            problems += [n for n in last.get("note") or [] if not last.get("complete") and n not in problems]
+    if problems:
+        for p in problems:
+            print("NG  " + p)
+        return 1
+    print("OK  最後の成功 %s / 一覧 %s 件 / 手元 %s 件 / 取っていない画像・原本 %s" % (
+        local_dt(good["at"]).strftime("%Y-%m-%d %H:%M"), good.get("listed"), good.get("total"), good.get("media_pending")))
+    return 0
 
 
 def probe():
@@ -1177,7 +1235,11 @@ def main():
     p.add_argument("--max-media", type=int, default=0, help="今回取る画像・原本の上限")
     p.add_argument("--accept-mass-delete", action="store_true", help="大量に消えていても削除として記録する")
     p.add_argument("--rebuild", action="store_true", help="手元の生データから Markdown を作り直す (通信なし)")
+    p.add_argument("--check", action="store_true", help="実行の記録を読み、止まっていないかを確かめる (通信なし)")
+    p.add_argument("--max-age-hours", type=float, default=36, help="--check で、最後の成功がこれより前なら問題とみなす (既定 36)")
     args = p.parse_args()
+    if args.check:
+        return check(args.max_age_hours)
     if args.probe:
         return probe()
     return run(args)
