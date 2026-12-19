@@ -30,7 +30,6 @@ def make_obj(n, title, **extra):
         "title": title,
         "summary": "summary of %d" % n,
         "tags": [{"name": "ai-tag", "flags": 2}, {"name": "mine", "flags": 8}],
-        "spaces": [{"id": "SPACE00000000000000001"}],
         "notes": [],
         "created": "2026-01-0%dT03:00:00.123456Z" % n,
         "modified": "2026-01-0%dT03:00:00.123456Z" % n,
@@ -75,6 +74,7 @@ class BackupTest(unittest.TestCase):
             blob={"path": "blobs/4.jpg", "type": "image/jpeg"},
         )
         m.files[(oid(4), "blob")] = (JPEG, "image/jpeg")
+        m.spaces[0]["objects"] = [{"id": oid(n)} for n in range(1, 6)]
         m.objects[oid(5)] = make_obj(5, "Plain bookmark", source={"url": "https://example.com/b"})
 
     def tearDown(self):
@@ -218,6 +218,34 @@ class BackupTest(unittest.TestCase):
         runs = [json.loads(l) for l in self.read(os.path.join(self.data, "runs.jsonl")).splitlines()]
         self.assertEqual(len(runs), 7)
         self.assertTrue(all(r["complete"] for r in runs))
+
+    def test_spaces(self):
+        # スペースは一覧には入っていない。/spaces の側から組み合わせる
+        self.run_backup()
+        self.assertIn('spaces: ["Reading"]', self.read(self.item(2)))
+        # 取れなかった回は、前回のものを使う (全件が「更新」になったり、スペースが消えたりしない)
+        self.mock.spaces_down = True
+        p = self.run_backup()
+        self.assertIn("更新 0 / 変化なし 5", p.stdout)
+        self.mock.spaces_down = False
+        # 出し入れと改名は「更新」になる
+        self.mock.spaces[0].update(name="Read later", objects=[{"id": oid(1)}])
+        p = self.run_backup()
+        self.assertIn("更新 5", p.stdout)
+        self.assertIn('spaces: ["Read later"]', self.read(self.item(1)))
+        self.assertNotIn("spaces:", self.read(self.item(2)))
+
+    def test_post_body_and_page_pdf(self):
+        m = self.mock
+        m.objects[oid(6)] = make_obj(6, "Post", mainEntity={
+            "@type": "XPost", "content": {"type": "text/markdown", "body": "投稿の本文"}})
+        m.objects[oid(7)] = make_obj(7, "Long page", mainEntity={"@type": "Article"},
+                                     screenshot={"path": "shots/7.pdf", "type": "application/pdf"})
+        m.files[(oid(7), "screenshot")] = (PDF, "application/octet-stream")
+        self.run_backup()
+        self.assertIn("## 本文\n\n投稿の本文", self.read(self.item(6)))
+        self.assertEqual(self.read_bytes(self.item(7, ".screenshot.pdf")), PDF)
+        self.assertRegex(self.read(self.item(7)), r"保存時のページ: \[.*\.screenshot\.pdf\]")
 
     def test_quota_stop_and_resume(self):
         # 30日枠の残りが少ない: 文章は全部取れて、画像・原本は次回に回る

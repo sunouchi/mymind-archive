@@ -24,7 +24,8 @@ class MockMymind:
         self.objects = {}   # id -> object (生きているもの)
         self.trash = {}     # id -> object ("deleted" 付き)
         self.files = {}     # (id, kind) -> (bytes, content-type)
-        self.spaces = [{"id": "SPACE00000000000000001", "name": "Reading"}]
+        self.spaces = [{"id": "SPACE00000000000000001", "name": "Reading", "objects": []}]
+        self.spaces_down = False
         self.key_mode = "decoded"       # "decoded" か "raw"
         self.path_with_query = False
         self.burst = {"q": 10000, "w": 300, "r": 10000}
@@ -147,6 +148,8 @@ class MockMymind:
                 mock.burst["r"] -= cost
                 rl = mock._rate_headers(cost)
 
+                if parts == ["spaces"] and mock.spaces_down:
+                    return self._problem(404, "NotFound", "down", rl)
                 if parts == ["spaces"]:
                     return self._send(200, json.dumps(mock.spaces).encode(), headers=rl)
 
