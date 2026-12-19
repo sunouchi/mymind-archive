@@ -34,6 +34,7 @@ class MockMymind:
         self.cdn_hits = 0
         self.truncate_list_after = None  # 一覧を途中で切る (壊れた通信のまね)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
+        self.server.handle_error = lambda *a: None  # 大きすぎるものを途中で切る試験で、切断の記録が出ないように
         self.port = self.server.server_address[1]
         self.base = "http://127.0.0.1:%d" % self.port
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
